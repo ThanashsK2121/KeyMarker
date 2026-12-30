@@ -34,7 +34,7 @@ using VisibleDict = System.Collections.Generic.Dictionary<int, bool>;
 
 namespace KeyMarker
 {
-    [BepInPlugin("com.custom.keymarker", "Key Marker", "1.0.0")]
+    [BepInPlugin("com.custom.keymarker", "Key Marker", "1.0.1")]
     public class KeyMarkerPlugin : BasePlugin
     {
         public static ManualLogSource Logger;
@@ -123,7 +123,7 @@ namespace KeyMarker
             ClassInjector.RegisterTypeInIl2Cpp<KeyMarkerRunner>();
             AddComponent<KeyMarkerRunner>();
 
-            Logger.LogInfo("Key Marker 1.0.0 loaded!");
+            Logger.LogInfo("Key Marker 1.0.1 loaded!");
         }
     }
 
@@ -362,6 +362,9 @@ namespace KeyMarker
         private float _rightClickTime = 0f;
         private SimpleContextMenuButton _injectedButton;
         private SimpleContextMenuButton _lastTemplateBtn;
+        private SimpleContextMenu _cachedContextMenu;
+        private readonly PointerEventData _reusablePointerData = new PointerEventData(null);
+        private readonly RaycastList _reusableRaycastResults = new RaycastList();
         private Sprite _markIcon;
 
         private Texture2D _texKeyIcon;
@@ -577,55 +580,68 @@ namespace KeyMarker
             _rightClickedIsKeycard = false;
             _rightClickedKeyId = string.Empty;
             _rightClickedKeyName = string.Empty;
-            _rightClickTime = Time.unscaledTime;
 
-            if (EventSystem.current == null) return;
+            var es = EventSystem.current;
+            if (es == null) return;
 
-            var pointerData = new PointerEventData(EventSystem.current)
+            _reusablePointerData.Reset();
+            _reusablePointerData.position = Input.mousePosition;
+            _reusableRaycastResults.Clear();
+
+            es.RaycastAll(_reusablePointerData, _reusableRaycastResults);
+
+            for (int i = 0; i < _reusableRaycastResults.Count; i++)
             {
-                position = Input.mousePosition
-            };
-
-            var results = new RaycastList();
-            EventSystem.current.RaycastAll(pointerData, results);
-
-            for (int i = 0; i < results.Count; i++)
-            {
-                var go = results[i].gameObject;
+                var go = _reusableRaycastResults[i].gameObject;
                 if (go == null) continue;
 
+                // Σταματάμε αμέσως μόλις βρούμε το 1ο ItemView (το πιο μπροστινό UI στοιχείο)
                 var itemView = go.GetComponentInParent<ItemView>();
-                if (itemView != null && itemView.Item != null)
+                if (itemView != null)
                 {
                     Item item = itemView.Item;
-                    if (item.TryGetItemComponent<KeyComponent>(out _))
+                    if (item != null && item.TryGetItemComponent<KeyComponent>(out _))
                     {
                         _lastRightClickWasKey = true;
                         _rightClickedIsKeycard = CheckItemIsKeycard(item);
                         _rightClickedKeyId = item.TemplateId;
                         _rightClickedKeyName = item.LocalizedName();
+                        _rightClickTime = Time.unscaledTime;
                         KeyDatabase.RegisterKeyType(_rightClickedKeyId, _rightClickedIsKeycard);
+                    }
+                    else
+                    {
+                        // Δεν είναι κλειδί -> κρύψε αμέσως το κουμπί χωρίς FindObjectOfType
+                        if (_injectedButton != null && _injectedButton.gameObject.activeSelf)
+                            _injectedButton.gameObject.SetActive(false);
+                        _rightClickTime = 0f;
                     }
                     return;
                 }
             }
+
+            if (_injectedButton != null && _injectedButton.gameObject.activeSelf)
+                _injectedButton.gameObject.SetActive(false);
+            _rightClickTime = 0f;
         }
 
         private void SyncContextButtonState()
         {
-            if (!IsInRaid() || !Cursor.visible) return;
-
-            var menu = UnityEngine.Object.FindObjectOfType<SimpleContextMenu>(false);
-            if (menu == null || !menu.gameObject.activeInHierarchy) return;
-
-            if (!_lastRightClickWasKey || string.IsNullOrEmpty(_rightClickedKeyId))
+            if (!IsInRaid() || !Cursor.visible || !_lastRightClickWasKey || string.IsNullOrEmpty(_rightClickedKeyId))
             {
-                if (_injectedButton != null)
-                    _injectedButton.gameObject.SetActive(false);
                 _rightClickTime = 0f;
                 return;
             }
 
+            if (_cachedContextMenu == null)
+            {
+                _cachedContextMenu = UnityEngine.Object.FindObjectOfType<SimpleContextMenu>(true);
+            }
+
+            if (_cachedContextMenu == null || !_cachedContextMenu.gameObject.activeInHierarchy)
+                return;
+
+            var menu = _cachedContextMenu;
             var existingBtns = menu.GetComponentsInChildren<SimpleContextMenuButton>(true);
             if (existingBtns == null || existingBtns.Length == 0) return;
 
@@ -695,6 +711,7 @@ namespace KeyMarker
 
             _rightClickTime = 0f;
         }
+
 
         private IEnumerator UnlockButtonSequence()
         {
