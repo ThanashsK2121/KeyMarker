@@ -17,24 +17,25 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
 using AnchorDict = System.Collections.Generic.Dictionary<int, UnityEngine.Transform>;
 using BoolDict = System.Collections.Generic.Dictionary<int, bool>;
-using BoolResult = Comfort.Common.Result<bool>;
 using DoorList = System.Collections.Generic.List<EFT.Interactive.WorldInteractiveObject>;
 using GameWorldSingleton = Comfort.Common.Singleton<EFT.GameWorld>;
 using KeyDict = System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<KeyMarker.KeyLocationData>>;
 using MarkedDict = System.Collections.Generic.Dictionary<string, string>;
 using RaycastList = Il2CppSystem.Collections.Generic.List<UnityEngine.EventSystems.RaycastResult>;
 using RectList = System.Collections.Generic.List<UnityEngine.Rect>;
+using StringSet = System.Collections.Generic.HashSet<string>;
 using SysList = System.Collections.Generic.List<KeyMarker.KeyLocationData>;
 using VisibleDict = System.Collections.Generic.Dictionary<int, bool>;
 
 namespace KeyMarker
 {
-    [BepInPlugin("com.custom.keymarker", "Key Marker", "1.0.1")]
+    [BepInPlugin("com.custom.keymarker", "Key Marker", "1.0.2")]
     public class KeyMarkerPlugin : BasePlugin
     {
         public static ManualLogSource Logger;
@@ -101,6 +102,7 @@ namespace KeyMarker
             BackgroundOpacity = Config.Bind("2. Appearance", "Background Opacity", 0.55f, new ConfigDescription("Transparency of the dark background badge", new AcceptableValueRange<float>(0f, 1f)));
             VerticalOffset = Config.Bind("2. Appearance", "Vertical Offset (Meters)", 0.0f, new ConfigDescription("Adjust marker height on all doors (-1.5m to +2.0m)", new AcceptableValueRange<float>(-1.5f, 2.0f)));
             LowObjectExtraHeight = Config.Bind("2. Appearance", "Car Trunk / Safe Height Boost", 0.55f, new ConfigDescription("Extra height boost for low objects like car trunks, safes, and cash registers", new AcceptableValueRange<float>(0f, 1.5f)));
+
             // 3. Behavior & Distance
             MinMarkerDistance = Config.Bind("3. Behavior & Distance", "Hide Closer Than (Meters)", 1.5f, new ConfigDescription("Hide marker when standing right next to the door", new AcceptableValueRange<float>(0f, 15f)));
             MaxMarkerDistance = Config.Bind("3. Behavior & Distance", "Max Distance (Meters)", 500f, new ConfigDescription("Hide marker beyond this distance", new AcceptableValueRange<float>(20f, 1500f)));
@@ -123,10 +125,9 @@ namespace KeyMarker
             ClassInjector.RegisterTypeInIl2Cpp<KeyMarkerRunner>();
             AddComponent<KeyMarkerRunner>();
 
-            Logger.LogInfo("Key Marker 1.0.1 loaded!");
+            Logger.LogInfo("Key Marker 1.0.2 loaded!");
         }
     }
-
     public class KeyLocationData
     {
         public string KeyTemplateId;
@@ -141,7 +142,7 @@ namespace KeyMarker
         private static readonly string DbPath = Path.Combine(BepInEx.Paths.ConfigPath, "KeyMarker_Locations.txt");
         private static readonly KeyDict _entries = new(StringComparer.OrdinalIgnoreCase);
         private static readonly MarkedDict _markedKeys = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> _knownKeycards = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly StringSet _knownKeycards = new(StringComparer.OrdinalIgnoreCase);
         private static float _lastToggleTime = -10f;
 
         public static bool HasAnyMarks => _markedKeys.Count > 0;
@@ -210,12 +211,13 @@ namespace KeyMarker
         {
             _markedKeys.Clear();
         }
+
         public static string GetMapsText(string keyTemplateId)
         {
             if (!_entries.TryGetValue(keyTemplateId, out var list) || list.Count == 0)
                 return "Enter raid to locate door";
 
-            var maps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var maps = new StringSet(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < list.Count; i++)
                 maps.Add(FormatMapName(list[i].MapId));
 
@@ -353,6 +355,7 @@ namespace KeyMarker
         private float _lastBgOpacity = -1f;
         private float _lastOccOpacity = -1f;
         private string _currentMapId = string.Empty;
+        private bool _hasScannedCurrentMap = false;
         private bool _hudVisible = true;
 
         private bool _lastRightClickWasKey = false;
@@ -362,6 +365,7 @@ namespace KeyMarker
         private float _rightClickTime = 0f;
         private SimpleContextMenuButton _injectedButton;
         private SimpleContextMenuButton _lastTemplateBtn;
+        private TMP_Text _cachedButtonLabel;
         private SimpleContextMenu _cachedContextMenu;
         private readonly PointerEventData _reusablePointerData = new PointerEventData(null);
         private readonly RaycastList _reusableRaycastResults = new RaycastList();
@@ -381,9 +385,21 @@ namespace KeyMarker
 
         private static bool IsInRaid()
         {
-            return GameWorldSingleton.Instantiated &&
-                   GameWorldSingleton.Instance != null &&
-                   GameWorldSingleton.Instance.MainPlayer != null;
+            if (!GameWorldSingleton.Instantiated || GameWorldSingleton.Instance == null)
+                return false;
+
+            var gw = GameWorldSingleton.Instance;
+            if (gw.MainPlayer == null)
+                return false;
+
+            if (gw.TryCast<HideoutGameWorld>() != null || gw.MainPlayer.TryCast<HideoutPlayer>() != null)
+                return false;
+
+            string locId = gw.LocationId;
+            if (string.IsNullOrEmpty(locId) || locId.Equals("hideout", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return true;
         }
 
         private static bool CheckItemIsKeycard(Item item)
@@ -458,6 +474,7 @@ namespace KeyMarker
             tex.Apply();
             return tex;
         }
+
         private static Texture2D CreateCardTexture(int s)
         {
             var tex = new Texture2D(s, s, TextureFormat.RGBA32, false) { filterMode = FilterMode.Bilinear };
@@ -536,7 +553,6 @@ namespace KeyMarker
             tex.Apply();
             return tex;
         }
-
         private void Update()
         {
             if (!KeyMarkerPlugin.ModEnabled.Value) return;
@@ -574,6 +590,7 @@ namespace KeyMarker
                 SyncContextButtonState();
             }
         }
+
         private void DetectRightClickedKey()
         {
             _lastRightClickWasKey = false;
@@ -595,7 +612,6 @@ namespace KeyMarker
                 var go = _reusableRaycastResults[i].gameObject;
                 if (go == null) continue;
 
-                // Σταματάμε αμέσως μόλις βρούμε το 1ο ItemView (το πιο μπροστινό UI στοιχείο)
                 var itemView = go.GetComponentInParent<ItemView>();
                 if (itemView != null)
                 {
@@ -611,7 +627,6 @@ namespace KeyMarker
                     }
                     else
                     {
-                        // Δεν είναι κλειδί -> κρύψε αμέσως το κουμπί χωρίς FindObjectOfType
                         if (_injectedButton != null && _injectedButton.gameObject.activeSelf)
                             _injectedButton.gameObject.SetActive(false);
                         _rightClickTime = 0f;
@@ -635,134 +650,110 @@ namespace KeyMarker
 
             if (_cachedContextMenu == null)
             {
-                _cachedContextMenu = UnityEngine.Object.FindObjectOfType<SimpleContextMenu>(true);
+                var uiCtx = ItemUiContext.Instance;
+                if (uiCtx != null)
+                    _cachedContextMenu = uiCtx.ContextMenu;
             }
 
             if (_cachedContextMenu == null || !_cachedContextMenu.gameObject.activeInHierarchy)
                 return;
 
             var menu = _cachedContextMenu;
-            var existingBtns = menu.GetComponentsInChildren<SimpleContextMenuButton>(true);
-            if (existingBtns == null || existingBtns.Length == 0) return;
-
-            SimpleContextMenuButton templateBtn = null;
-            for (int i = 0; i < existingBtns.Length; i++)
-            {
-                var btn = existingBtns[i];
-                if (btn.gameObject.activeInHierarchy && !btn.Blocked && !btn._locked &&
-                    !btn.name.Contains("Discard", StringComparison.OrdinalIgnoreCase) &&
-                    !btn.name.Contains("KeyMarker", StringComparison.OrdinalIgnoreCase))
-                {
-                    templateBtn = btn;
-                    break;
-                }
-            }
-
-            if (templateBtn == null)
-                templateBtn = existingBtns[0];
-
-            _lastTemplateBtn = templateBtn;
 
             if (_injectedButton == null)
             {
+                var existingBtns = menu.GetComponentsInChildren<SimpleContextMenuButton>(true);
+                if (existingBtns == null || existingBtns.Length == 0) return;
+
+                SimpleContextMenuButton templateBtn = null;
+                for (int i = 0; i < existingBtns.Length; i++)
+                {
+                    var btn = existingBtns[i];
+                    if (btn.gameObject.activeInHierarchy && !btn.Blocked && !btn._locked &&
+                        !btn.name.Contains("Discard", StringComparison.OrdinalIgnoreCase) &&
+                        !btn.name.Contains("KeyMarker", StringComparison.OrdinalIgnoreCase))
+                    {
+                        templateBtn = btn;
+                        break;
+                    }
+                }
+
+                if (templateBtn == null)
+                    templateBtn = existingBtns[0];
+
+                _lastTemplateBtn = templateBtn;
+
                 var cloneObj = UnityEngine.Object.Instantiate(templateBtn.gameObject, templateBtn.transform.parent);
                 cloneObj.name = "KeyMarker_MarkButton";
                 _injectedButton = cloneObj.GetComponent<SimpleContextMenuButton>();
+
+                if (_injectedButton != null)
+                {
+                    Action onClick = () =>
+                    {
+                        if (!string.IsNullOrEmpty(_rightClickedKeyId))
+                        {
+                            KeyDatabase.ToggleMark(_rightClickedKeyId, _rightClickedKeyName, _rightClickedIsKeycard);
+                        }
+                        menu.Close();
+                    };
+
+                    var il2cppAction = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(onClick);
+
+                    _injectedButton.Blocked = false;
+                    _injectedButton._locked = false;
+                    _injectedButton.Show(
+                        "MARK DOOR",
+                        string.Empty,
+                        _markIcon,
+                        il2cppAction,
+                        null,
+                        false,
+                        false
+                    );
+
+                    _cachedButtonLabel = _injectedButton.GetComponentInChildren<TMP_Text>(true);
+
+                    var transforms = _injectedButton.GetComponentsInChildren<Transform>(true);
+                    for (int i = 0; i < transforms.Length; i++)
+                    {
+                        string tName = transforms[i].name;
+                        if (tName.Contains("Lock", StringComparison.OrdinalIgnoreCase) ||
+                            tName.Contains("Block", StringComparison.OrdinalIgnoreCase) ||
+                            tName.Contains("Disable", StringComparison.OrdinalIgnoreCase))
+                        {
+                            transforms[i].gameObject.SetActive(false);
+                        }
+                    }
+                }
             }
 
             if (_injectedButton != null)
             {
                 _injectedButton.gameObject.SetActive(true);
-
-                int targetIdx = templateBtn.transform.GetSiblingIndex();
-                if (_injectedButton.transform.GetSiblingIndex() > targetIdx)
-                    _injectedButton.transform.SetSiblingIndex(targetIdx);
-
-                string capturedId = _rightClickedKeyId;
-                string capturedName = _rightClickedKeyName;
-                bool capturedIsCard = _rightClickedIsKeycard;
-                bool isAlreadyMarked = KeyDatabase.IsMarked(capturedId);
-                string caption = isAlreadyMarked ? "UNMARK DOOR" : "MARK DOOR";
-
-                Action onClick = () =>
-                {
-                    KeyDatabase.ToggleMark(capturedId, capturedName, capturedIsCard);
-                    menu.Close();
-                };
-
-                var il2cppAction = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(onClick);
-
+                _injectedButton.enabled = true;
                 _injectedButton.Blocked = false;
                 _injectedButton._locked = false;
 
-                _injectedButton.Show(
-                    caption,
-                    string.Empty,
-                    _markIcon,
-                    il2cppAction,
-                    null,
-                    false,
-                    false
-                );
+                if (_lastTemplateBtn != null)
+                {
+                    int targetIdx = _lastTemplateBtn.transform.GetSiblingIndex();
+                    if (_injectedButton.transform.GetSiblingIndex() > targetIdx)
+                        _injectedButton.transform.SetSiblingIndex(targetIdx);
+                }
 
-                UnlockInjectedButton();
-                StartCoroutine(UnlockButtonSequence().WrapToIl2Cpp());
+                bool isAlreadyMarked = KeyDatabase.IsMarked(_rightClickedKeyId);
+                string caption = isAlreadyMarked ? "UNMARK DOOR" : "MARK DOOR";
+
+                if (_cachedButtonLabel == null)
+                    _cachedButtonLabel = _injectedButton.GetComponentInChildren<TMP_Text>(true);
+
+                if (_cachedButtonLabel != null)
+                    _cachedButtonLabel.text = caption;
             }
 
             _rightClickTime = 0f;
         }
-
-
-        private IEnumerator UnlockButtonSequence()
-        {
-            UnlockInjectedButton();
-            yield return null;
-            UnlockInjectedButton();
-            yield return new WaitForEndOfFrame();
-            UnlockInjectedButton();
-        }
-
-        private void UnlockInjectedButton()
-        {
-            if (_injectedButton == null || !_injectedButton.gameObject.activeInHierarchy) return;
-
-            _injectedButton.enabled = true;
-            _injectedButton.Blocked = false;
-            _injectedButton._locked = false;
-            _injectedButton.SetButtonInteraction(new BoolResult(true).Cast<Comfort.Common.IResult>());
-
-            if (_lastTemplateBtn != null)
-            {
-                int targetIdx = _lastTemplateBtn.transform.GetSiblingIndex();
-                if (_injectedButton.transform.GetSiblingIndex() > targetIdx)
-                    _injectedButton.transform.SetSiblingIndex(targetIdx);
-
-                var srcGraphics = _lastTemplateBtn.GetComponentsInChildren<Graphic>(true);
-                var dstGraphics = _injectedButton.GetComponentsInChildren<Graphic>(true);
-                int count = Mathf.Min(srcGraphics.Length, dstGraphics.Length);
-                for (int i = 0; i < count; i++)
-                {
-                    if (srcGraphics[i] != null && dstGraphics[i] != null)
-                    {
-                        if (dstGraphics[i] is Image img && img.sprite == _markIcon) continue;
-                        dstGraphics[i].color = srcGraphics[i].color;
-                    }
-                }
-            }
-
-            var transforms = _injectedButton.GetComponentsInChildren<Transform>(true);
-            for (int i = 0; i < transforms.Length; i++)
-            {
-                string tName = transforms[i].name;
-                if (tName.Contains("Lock", StringComparison.OrdinalIgnoreCase) ||
-                    tName.Contains("Block", StringComparison.OrdinalIgnoreCase) ||
-                    tName.Contains("Disable", StringComparison.OrdinalIgnoreCase))
-                {
-                    transforms[i].gameObject.SetActive(false);
-                }
-            }
-        }
-
         private Transform CreateDoorAnchor(WorldInteractiveObject door)
         {
             int id = door.GetInstanceID();
@@ -825,12 +816,14 @@ namespace KeyMarker
 
         private IEnumerator ScanRaidDoorsLoop()
         {
-            var wait = new WaitForSeconds(0.5f);
+            var waitInRaid = new WaitForSeconds(1.0f);
+            var waitOutOfRaid = new WaitForSeconds(2.0f);
+
             while (true)
             {
                 if (!KeyMarkerPlugin.ModEnabled.Value)
                 {
-                    yield return wait;
+                    yield return waitOutOfRaid;
                     continue;
                 }
 
@@ -838,8 +831,10 @@ namespace KeyMarker
                 {
                     var gw = GameWorldSingleton.Instance;
                     string mapId = gw.LocationId ?? "Unknown";
-                    if (_raidDoors.Count == 0 || _currentMapId != mapId)
+
+                    if (!_hasScannedCurrentMap || _currentMapId != mapId)
                     {
+                        _hasScannedCurrentMap = true;
                         _currentMapId = mapId;
                         _raidDoors.Clear();
                         _doorAnchors.Clear();
@@ -862,19 +857,25 @@ namespace KeyMarker
                             }
                         }
                     }
-                }
-                else if (_raidDoors.Count > 0)
-                {
-                    _raidDoors.Clear();
-                    _doorAnchors.Clear();
-                    _doorVisible.Clear();
-                    _doorIsLowObject.Clear();
-                    _doorIsKeycard.Clear();
-                    _doorIsSafe.Clear();
-                    _currentMapId = string.Empty;
-                }
 
-                yield return wait;
+                    yield return waitInRaid;
+                }
+                else
+                {
+                    if (_hasScannedCurrentMap || _raidDoors.Count > 0)
+                    {
+                        _hasScannedCurrentMap = false;
+                        _raidDoors.Clear();
+                        _doorAnchors.Clear();
+                        _doorVisible.Clear();
+                        _doorIsLowObject.Clear();
+                        _doorIsKeycard.Clear();
+                        _doorIsSafe.Clear();
+                        _currentMapId = string.Empty;
+                    }
+
+                    yield return waitOutOfRaid;
+                }
             }
         }
 
@@ -970,6 +971,7 @@ namespace KeyMarker
             _cam = Camera.main;
             return _cam;
         }
+
         private void OnGUI()
         {
             if (Event.current.type != EventType.Repaint) return;
@@ -995,7 +997,6 @@ namespace KeyMarker
             Color baseCardCol = KeyMarkerPlugin.KeycardColor.Value;
             Color baseSafeCol = KeyMarkerPlugin.SafeColor.Value;
             Color baseDistCol = KeyMarkerPlugin.DistanceColor.Value;
-
             int baseFont = KeyMarkerPlugin.FontSize.Value;
             bool dynScale = KeyMarkerPlugin.DynamicScaling.Value;
             bool preventOverlap = KeyMarkerPlugin.PreventOverlapStacking.Value;
@@ -1012,86 +1013,65 @@ namespace KeyMarker
             float lookRadius = KeyMarkerPlugin.LookRadiusPixels.Value;
             bool fadeWalls = KeyMarkerPlugin.FadeBehindWalls.Value;
             float occMult = KeyMarkerPlugin.OccludedOpacity.Value;
-
             bool isAimingDownSights = Input.GetMouseButton(1);
-
             float camW = cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width;
             float camH = cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height;
             float screenW = Screen.width;
             float screenH = Screen.height;
             Vector2 screenCenter = new Vector2(screenW * 0.5f, screenH * 0.5f);
-
             float playerY = GameWorldSingleton.Instance?.MainPlayer?.Transform?.position.y ?? cam.transform.position.y - 1.5f;
-
             _drawnRects.Clear();
-
             for (int i = 0; i < _raidDoors.Count; i++)
             {
                 var door = _raidDoors[i];
                 if (door == null) continue;
-
                 string doorKeyId = door.KeyId;
                 if (!KeyDatabase.IsMarked(doorKeyId)) continue;
-
                 if (KeyMarkerPlugin.AutoClearOnUnlock.Value && door.DoorState != EDoorState.Locked)
                 {
                     KeyDatabase.RemoveMark(doorKeyId);
                     continue;
                 }
-
                 int doorId = door.GetInstanceID();
                 if (!_doorAnchors.TryGetValue(doorId, out Transform anchor) || anchor == null)
                 {
                     anchor = CreateDoorAnchor(door);
                     _doorAnchors[doorId] = anchor;
                 }
-
                 float extraY = (_doorIsLowObject.TryGetValue(doorId, out bool isLow) && isLow) ? lowBoost : 0f;
                 Vector3 worldPos = anchor.position + Vector3.up * (vOffset + extraY);
                 float dist = Vector3.Distance(cam.transform.position, worldPos);
                 if (dist < minDist || dist > maxDist) continue;
-
                 Vector3 screenPos = cam.WorldToScreenPoint(worldPos);
                 bool isBehindCamera = screenPos.z <= 0f;
-
                 float normX = screenPos.x / camW;
                 float normY = screenPos.y / camH;
-
                 float guiX = normX * screenW;
                 float guiY = screenH - (normY * screenH);
-
                 if (isBehindCamera)
                 {
                     guiX = screenW - guiX;
                     guiY = screenH - guiY;
                 }
-
                 bool isOffscreen = isBehindCamera ||
-                                   guiX < edgeMargin || guiX > screenW - edgeMargin ||
-                                   guiY < edgeMargin || guiY > screenH - edgeMargin;
-
+                guiX < edgeMargin || guiX > screenW - edgeMargin ||
+                guiY < edgeMargin || guiY > screenH - edgeMargin;
                 if (isOffscreen && !showOffscreen) continue;
-
                 bool isVisible = !fadeWalls || !_doorVisible.TryGetValue(doorId, out bool vis) || vis;
                 float alphaMult = isVisible ? 1f : occMult;
                 if (isOffscreen) alphaMult *= 0.85f;
-
                 string keyDisplayName = KeyDatabase.GetMarkedName(doorKeyId);
                 bool isCard = showLockIcons &&
-                              (KeyDatabase.IsKeycard(doorKeyId) || (_doorIsKeycard.TryGetValue(doorId, out bool dCard) && dCard));
-
+                (KeyDatabase.IsKeycard(doorKeyId) || (_doorIsKeycard.TryGetValue(doorId, out bool dCard) && dCard));
                 bool isSafe = !isCard && showLockIcons &&
-                              ((_doorIsSafe.TryGetValue(doorId, out bool dSafe) && dSafe) ||
-                               keyDisplayName.IndexOf("safe", StringComparison.OrdinalIgnoreCase) >= 0);
-
+                ((_doorIsSafe.TryGetValue(doorId, out bool dSafe) && dSafe) ||
+                keyDisplayName.IndexOf("safe", StringComparison.OrdinalIgnoreCase) >= 0);
                 Color activeBaseCol = isSafe ? baseSafeCol : (isCard ? baseCardCol : baseKeyCol);
                 Texture2D activeTex = isSafe ? _texSafeIcon : (isCard ? _texCardIcon : _texKeyIcon);
-
                 Color mainCol = new Color(activeBaseCol.r, activeBaseCol.g, activeBaseCol.b, activeBaseCol.a * alphaMult);
                 Color distCol = new Color(baseDistCol.r, baseDistCol.g, baseDistCol.b, baseDistCol.a * alphaMult);
                 string mainHex = ColorUtility.ToHtmlStringRGBA(mainCol);
                 string distHex = ColorUtility.ToHtmlStringRGBA(distCol);
-
                 string floorArrow = string.Empty;
                 if (showFloorArrows)
                 {
@@ -1099,45 +1079,37 @@ namespace KeyMarker
                     if (dy >= floorThresh) floorArrow = " ▲";
                     else if (dy <= -floorThresh) floorArrow = " ▼";
                 }
-
                 string richText;
                 string plainShadowText;
                 bool showIconHere = !isOffscreen && showLockIcons && activeTex != null;
-
                 if (isOffscreen)
                 {
                     Vector2 dirFromCenter = new Vector2(guiX - screenCenter.x, guiY - screenCenter.y);
                     if (dirFromCenter.sqrMagnitude < 0.001f)
                         dirFromCenter = Vector2.down;
                     dirFromCenter.Normalize();
-
                     float halfW = (screenW * 0.5f) - edgeMargin;
                     float halfH = (screenH * 0.5f) - edgeMargin;
-
                     float scaleX = Mathf.Abs(dirFromCenter.x) > 0.0001f ? halfW / Mathf.Abs(dirFromCenter.x) : float.MaxValue;
                     float scaleY = Mathf.Abs(dirFromCenter.y) > 0.0001f ? halfH / Mathf.Abs(dirFromCenter.y) : float.MaxValue;
                     float scale = Mathf.Min(scaleX, scaleY);
-
                     guiX = Mathf.Round(screenCenter.x + dirFromCenter.x * scale);
                     guiY = Mathf.Round(screenCenter.y + dirFromCenter.y * scale);
-
                     string edgeArrow;
                     if (Mathf.Abs(dirFromCenter.x) > Mathf.Abs(dirFromCenter.y))
                         edgeArrow = dirFromCenter.x > 0f ? "▶" : "◀";
                     else
                         edgeArrow = dirFromCenter.y > 0f ? "▼" : "▲";
-
                     _labelStyle.fontSize = Mathf.Max(11, baseFont - 1);
                     _shadowStyle.fontSize = _labelStyle.fontSize;
-
                     if (showDist)
                     {
-                        richText = $"<color=#{mainHex}>{edgeArrow}</color> <color=#{distHex}>{dist:F0}m{floorArrow}</color>";
+                        richText = $"<color=#{mainHex}>{edgeArrow} <color=#{distHex}>{dist:F0}m{floorArrow}";
                         plainShadowText = $"{edgeArrow} {dist:F0}m{floorArrow}";
                     }
                     else
                     {
-                        richText = $"<color=#{mainHex}>{edgeArrow}</color>";
+                        richText = $"<color=#{mainHex}>{edgeArrow}";
                         plainShadowText = edgeArrow;
                     }
                 }
@@ -1145,7 +1117,6 @@ namespace KeyMarker
                 {
                     guiX = Mathf.Round(guiX);
                     guiY = Mathf.Round(guiY);
-
                     int currentFont = baseFont;
                     if (dynScale)
                     {
@@ -1154,7 +1125,6 @@ namespace KeyMarker
                     }
                     _labelStyle.fontSize = currentFont;
                     _shadowStyle.fontSize = currentFont;
-
                     bool displayFullName = showName;
                     if (compactMode)
                     {
@@ -1163,15 +1133,14 @@ namespace KeyMarker
                         bool adsOk = !requireAds || isAimingDownSights;
                         displayFullName = showName && withinRadius && adsOk;
                     }
-
                     if (displayFullName && showDist)
                     {
-                        richText = $"<color=#{mainHex}>{keyDisplayName}</color>\n<color=#{distHex}>{dist:F0}m{floorArrow}</color>";
+                        richText = $"<color=#{mainHex}>{keyDisplayName}\n<color=#{distHex}>{dist:F0}m{floorArrow}";
                         plainShadowText = $"{keyDisplayName}\n{dist:F0}m{floorArrow}";
                     }
                     else if (displayFullName)
                     {
-                        richText = $"<color=#{mainHex}>{keyDisplayName}</color>";
+                        richText = $"<color=#{mainHex}>{keyDisplayName}";
                         plainShadowText = keyDisplayName;
                     }
                     else if (showDist)
